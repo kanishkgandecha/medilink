@@ -5,6 +5,13 @@ const { formatAppointment } = require('../utils/virtuals');
 const { getPagination } = require('../utils/pagination');
 const { runSerializableTransaction } = require('../utils/transactions');
 const crypto = require('crypto');
+const path = require('path');
+const fs = require('fs/promises');
+const { REPORT_ATTACHMENT_DIR } = require('../middleware/upload');
+const { SAFE_USER_SELECT } = require('../utils/safeUser');
+const { isDoctorUser, getDoctorProfileId, doctorCareWhere } = require('../utils/careScope');
+const { patientListSelectForUser, canViewClinicalDetail } = require('../utils/patientProjection');
+const { normalizeBloodGroup } = require('../utils/bloodGroup');
 const toAuditJson = (value) => JSON.parse(JSON.stringify(value));
 
 const generatePatientId = () => `PAT${Date.now().toString().slice(-6)}${crypto.randomInt(100000, 1000000)}`;
@@ -175,7 +182,7 @@ exports.createPatient = asyncHandler(async (req, res) => {
     }
 
     return tx.patient.create({
-      data: { userId: targetUser.id, patientId: generatePatientId(), bloodGroup: bloodGroup || null,
+      data: { userId: targetUser.id, patientId: generatePatientId(), bloodGroup: normalizeBloodGroup(bloodGroup) || null,
         emergencyContact: emergencyContact || null, allergies: allergies || [], insuranceInfo: insuranceInfo || null },
       include: {
       user: {
@@ -249,7 +256,14 @@ exports.getPatients = asyncHandler(async (req, res) => {
   const { search, bloodGroup } = req.query;
 
   const where = { archivedAt: null, user: { isActive: true } };
-  if (bloodGroup) where.bloodGroup = bloodGroup;
+  if (bloodGroup) where.bloodGroup = normalizeBloodGroup(bloodGroup);
+
+  // Doctors see only patients they are in a care relationship with.
+  if (isDoctorUser(req.user)) {
+    const doctorId = await getDoctorProfileId(req.user.id);
+    if (!doctorId) return res.status(200).json({ success: true, count: 0, total: 0, page: 1, pages: 0, data: [] });
+    where.AND = [doctorCareWhere(doctorId)];
+  }
 
   if (search) {
     where.OR = [
@@ -262,30 +276,11 @@ exports.getPatients = asyncHandler(async (req, res) => {
 
   const { page, limit: take, skip } = getPagination(req.query);
 
+  // Minimum-necessary projection per role; clinical sub-records are served
+  // only by the care-scoped record endpoints, never by the list.
   const patients = await prisma.patient.findMany({
     where,
-    include: {
-      user: {
-        select: {
-          id: true,
-          name: true,
-          email: true,
-          phone: true,
-          street: true,
-          city: true,
-          state: true,
-          zipCode: true,
-          country: true,
-          dateOfBirth: true,
-          gender: true,
-        },
-      },
-      medicalHistory: { where: { isVoided: false } },
-      currentMedications: true,
-      labReports: true,
-      imagingData: true,
-      admissionHistory: true,
-    },
+    select: patientListSelectForUser(req.user),
     orderBy: { createdAt: 'desc' },
     take,
     skip,
@@ -306,8 +301,15 @@ exports.getPatients = asyncHandler(async (req, res) => {
 });
 
 exports.getPatient = asyncHandler(async (req, res) => {
+  const where = { OR: [{ id: req.params.id }, { legacyMongoId: req.params.id }] };
+  if (!canViewClinicalDetail(req.user)) {
+    // Receptionist / Pharmacist / Ward Manager get their role's summary only.
+    const summary = await prisma.patient.findFirst({ where, select: patientListSelectForUser(req.user) });
+    if (!summary) return res.status(404).json({ success: false, message: 'Patient not found' });
+    return res.status(200).json({ success: true, data: formatPatientResponse(summary) });
+  }
   const patient = await prisma.patient.findFirst({
-    where: { OR: [{ id: req.params.id }, { legacyMongoId: req.params.id }] },
+    where,
     include: {
       user: {
         select: {
@@ -433,8 +435,18 @@ exports.updatePatient = asyncHandler(async (req, res) => {
   delete req.body.userId;
   delete req.body.patientId;
 
+  if (req.user.role === 'Patient') {
+    const clinicalFields = ['bloodGroup', 'allergies'].filter((field) => req.body[field] !== undefined);
+    if (clinicalFields.length) {
+      return res.status(403).json({
+        success: false,
+        message: 'Clinical details such as blood group and allergies can only be updated by clinical staff',
+      });
+    }
+  }
+
   const data = {};
-  if (req.body.bloodGroup) data.bloodGroup = req.body.bloodGroup;
+  if (req.body.bloodGroup) data.bloodGroup = normalizeBloodGroup(req.body.bloodGroup);
   if (req.body.emergencyContact) data.emergencyContact = req.body.emergencyContact;
   if (req.body.allergies) data.allergies = req.body.allergies;
   if (req.body.insuranceInfo) data.insuranceInfo = req.body.insuranceInfo;
@@ -544,7 +556,7 @@ exports.addMedicalHistory = asyncHandler(async (req, res) => {
 
   const updatedPatient = await prisma.patient.findUnique({
     where: { id: patient.id },
-    include: { medicalHistory: { where: { isVoided: false } }, user: true },
+    include: { medicalHistory: { where: { isVoided: false } }, user: { select: SAFE_USER_SELECT } },
   });
 
   res.status(200).json({
@@ -594,7 +606,7 @@ exports.updateMedicalHistory = asyncHandler(async (req, res) => {
 
   const updatedPatient = await prisma.patient.findUnique({
     where: { id: patient.id },
-    include: { medicalHistory: { where: { isVoided: false } }, user: true },
+    include: { medicalHistory: { where: { isVoided: false } }, user: { select: SAFE_USER_SELECT } },
   });
 
   res.status(200).json({
@@ -639,7 +651,7 @@ exports.deleteMedicalHistory = asyncHandler(async (req, res) => {
 
   const updatedPatient = await prisma.patient.findUnique({
     where: { id: patient.id },
-    include: { medicalHistory: { where: { isVoided: false } }, user: true },
+    include: { medicalHistory: { where: { isVoided: false } }, user: { select: SAFE_USER_SELECT } },
   });
 
   res.status(200).json({
@@ -669,6 +681,11 @@ exports.addLabReport = asyncHandler(async (req, res) => {
     });
   }
 
+  // Diagnostic staff may only create reports within their own modality.
+  if (isDiagnosticRole(req.user) && isRadiologyUser(req.user) !== isRadiologyReport({ testType: req.body.testType })) {
+    return res.status(403).json({ success: false, message: 'Not authorized to create a report for this modality' });
+  }
+
   await runSerializableTransaction(async (tx) => {
     const report = await tx.labReport.create({ data: {
       patientId: patient.id,
@@ -692,7 +709,7 @@ exports.addLabReport = asyncHandler(async (req, res) => {
 
   const updatedPatient = await prisma.patient.findUnique({
     where: { id: patient.id },
-    include: { labReports: true, user: true },
+    include: { labReports: true, user: { select: SAFE_USER_SELECT } },
   });
 
   res.status(200).json({
@@ -700,6 +717,111 @@ exports.addLabReport = asyncHandler(async (req, res) => {
     message: 'Lab report added successfully',
     data: formatPatientResponse(updatedPatient),
   });
+});
+
+// Diagnostic staff may only attach to / view reports within their own modality
+// (the same scoping getDiagnosticWorkspace/getDiagnosticRecords already enforce
+// for reading the report list) — a lab technician cannot touch an X-Ray report
+// and vice versa, even though both roles pass requirePatientAccess.
+const isDiagnosticRole = (user) => {
+  const key = String(user?.subRole || user?.role || '').replace(/[^a-z]/gi, '').toLowerCase();
+  return key === 'labtechnician' || key === 'radiologytechnician';
+};
+
+exports.uploadLabReportAttachment = asyncHandler(async (req, res) => {
+  const patient = req.patientResource;
+  const report = await prisma.labReport.findFirst({
+    where: { id: req.params.reportId, patientId: patient.id },
+  });
+
+  if (!report) {
+    if (req.file?.path) await fs.unlink(req.file.path).catch(() => {});
+    return res.status(404).json({ success: false, message: 'Report not found' });
+  }
+
+  if (isDiagnosticRole(req.user) && isRadiologyUser(req.user) !== isRadiologyReport(report)) {
+    if (req.file?.path) await fs.unlink(req.file.path).catch(() => {});
+    return res.status(403).json({ success: false, message: 'Not authorized to attach a file to this report' });
+  }
+
+  if (!req.file) {
+    return res.status(400).json({ success: false, message: 'No file provided' });
+  }
+
+  const wantsReplace = req.query.replace === 'true' || req.body.replace === 'true' || req.body.replace === true;
+  if (report.attachmentStoredName && !wantsReplace) {
+    await fs.unlink(req.file.path).catch(() => {});
+    return res.status(409).json({
+      success: false,
+      message: `This report already has an attachment (${report.attachmentOriginalName}). Resubmit with replace=true to overwrite it.`,
+      existingAttachment: {
+        originalName: report.attachmentOriginalName,
+        uploadedAt: report.attachmentUploadedAt,
+      },
+    });
+  }
+
+  const previousStoredName = report.attachmentStoredName;
+  let updated;
+  try {
+    updated = await prisma.labReport.update({
+      where: { id: report.id },
+      data: {
+        attachmentStoredName: req.file.filename,
+        attachmentOriginalName: req.file.originalname,
+        attachmentMimeType: req.file.mimetype,
+        attachmentSize: req.file.size,
+        attachmentUploadedAt: new Date(),
+        attachmentUploadedById: req.user.id,
+      },
+    });
+  } catch (err) {
+    await fs.unlink(req.file.path).catch(() => {});
+    throw err;
+  }
+
+  // Only remove the previous file once the new one is safely recorded.
+  if (previousStoredName && previousStoredName !== req.file.filename) {
+    await fs.unlink(path.join(REPORT_ATTACHMENT_DIR, previousStoredName)).catch(() => {});
+  }
+
+  res.status(200).json({
+    success: true,
+    message: previousStoredName ? 'Attachment replaced successfully' : 'Attachment uploaded successfully',
+    data: {
+      attachmentOriginalName: updated.attachmentOriginalName,
+      attachmentMimeType: updated.attachmentMimeType,
+      attachmentSize: updated.attachmentSize,
+      attachmentUploadedAt: updated.attachmentUploadedAt,
+    },
+  });
+});
+
+exports.downloadLabReportAttachment = asyncHandler(async (req, res) => {
+  const patient = req.patientResource;
+  const report = await prisma.labReport.findFirst({
+    where: { id: req.params.reportId, patientId: patient.id },
+  });
+
+  if (!report || !report.attachmentStoredName) {
+    return res.status(404).json({ success: false, message: 'No attachment found for this report' });
+  }
+
+  if (isDiagnosticRole(req.user) && isRadiologyUser(req.user) !== isRadiologyReport(report)) {
+    return res.status(403).json({ success: false, message: 'Not authorized to access this report' });
+  }
+
+  const filePath = path.join(REPORT_ATTACHMENT_DIR, report.attachmentStoredName);
+  try {
+    await fs.access(filePath);
+  } catch {
+    return res.status(404).json({ success: false, message: 'Attachment file is no longer available' });
+  }
+
+  const safeName = (report.attachmentOriginalName || 'report').replace(/[\r\n"]/g, '_');
+  res.setHeader('Content-Type', report.attachmentMimeType || 'application/octet-stream');
+  res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
+  res.sendFile(filePath);
 });
 
 exports.getPatientStats = asyncHandler(async (req, res) => {

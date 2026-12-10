@@ -8,6 +8,7 @@ export const register = async (userData) => {
   return await api.post('/auth/register', userData)
 }
 
+// Revokes every token issued to this account on the server.
 export const logout = async () => {
   return await api.post('/auth/logout')
 }
@@ -34,6 +35,11 @@ export const updateProfile = async (data) => {
 
 export const getMyProfile = async () => {
   return await api.get('/auth/my-profile')
+}
+
+// Uploaded avatars are private; fetch the signed-in user's own avatar as a blob.
+export const getAvatarBlob = async () => {
+  return await api.get('/auth/avatar', { responseType: 'blob' })
 }
 
 export const uploadAvatar = async (file) => {

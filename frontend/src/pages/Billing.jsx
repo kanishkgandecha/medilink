@@ -19,6 +19,7 @@ import ScopeBadge from '../components/common/ScopeBadge'
 import ErrorState from '../components/common/ErrorState'
 import { getBillingCapability } from '../config/pageCapabilities'
 import { getUserRoleKey } from '../config/rolePolicy'
+import { fetchAllPages } from '../services/pagination'
 
 const downloadBillPdf = async (bill) => {
   const { generateBillPdf } = await import('../utils/generateBillPdf')
@@ -35,6 +36,9 @@ const BILL_TYPE_META = {
   Ward:         { icon: Bed,          color: 'bg-sky-100 text-sky-700 dark:bg-sky-900/30 dark:text-sky-400' },
   Other:        { icon: Receipt,      color: 'bg-gray-100 text-gray-600 dark:bg-gray-700 dark:text-gray-400' }
 }
+
+export const normalizeBillingStatusForDisplay = (status) =>
+  status === 'Partially_Paid' ? 'Partially-Paid' : status
 
 const STATUS_COLOR = {
   Paid:            'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400',
@@ -297,8 +301,8 @@ const Billing = () => {
     setLoading(true)
     setFetchError(null)
     try {
-      const res = await billingService.getAllBills({ limit: 500 })
-      setBills(res.bills || [])
+      const res = await fetchAllPages(billingService.getAllBills, {}, { key: 'bills' })
+      setBills((res.bills || []).map(b => ({ ...b, paymentStatus: normalizeBillingStatusForDisplay(b.paymentStatus) })))
     } catch (err) {
       setFetchError(err)
       toast.error(err.response?.data?.message || err.message || 'Failed to fetch bills')
@@ -309,7 +313,7 @@ const Billing = () => {
 
   const fetchPatients = async () => {
     try {
-      const res = await billingService.getAllPatients({ limit: 1000 })
+      const res = await fetchAllPages(billingService.getAllPatients)
       setPatients(res.data || [])
     } catch (err) {
       toast.error(err.message || 'Failed to load patients for invoicing')
@@ -332,7 +336,7 @@ const Billing = () => {
   const fetchMedicines = async () => {
     setMedLoading(true)
     try {
-      const res = await api.get('/medicines', { params: { limit: 500, isActive: true } })
+      const res = await fetchAllPages((params) => api.get('/medicines', { params }))
       const list = res.data || []
       setMedicines(list)
       const qtys = {}

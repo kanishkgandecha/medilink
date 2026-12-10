@@ -3,6 +3,12 @@ const asyncHandler = require('../utils/asyncHandler');
 const sendEmail = require('../utils/email');
 const crypto = require('crypto');
 const logger = require('../utils/logger');
+const { logSafeError } = require('../utils/redact');
+const { SAFE_USER_SELECT } = require('../utils/safeUser');
+const { recordAudit } = require('../utils/audit');
+const path = require('path');
+const fs = require('fs');
+const { AVATAR_DIR, LEGACY_AVATAR_DIR } = require('../middleware/upload');
 const { matchPassword, hashPassword, generateToken, getResetPasswordToken } = require('../utils/userHelpers');
 
 const register = async (req, res, next) => {
@@ -59,6 +65,7 @@ const register = async (req, res, next) => {
     });
 
     const token = generateToken(user);
+    void recordAudit({ req, action: 'ACCOUNT_REGISTERED', actorId: user.id, actorRole: 'Patient', resourceType: 'User', resourceId: user.id });
 
     const userResponse = {
       id: user.id,
@@ -80,15 +87,21 @@ const register = async (req, res, next) => {
       token,
     });
   } catch (err) {
-    logger.error('Registration error:', err.message);
+    logSafeError(logger, 'registration_failed', err, { requestId: req.id });
 
     return res.status(500).json({
       success: false,
       message: 'Internal server error',
-      error: process.env.NODE_ENV === 'development' ? err.message : undefined,
     });
   }
 };
+
+// Per-account brute-force protection. After LOGIN_MAX_FAILED_ATTEMPTS wrong
+// passwords the account is locked for LOGIN_LOCK_MINUTES (even for a correct
+// password); a successful login resets the counter.
+const maxFailedAttempts = () => Math.max(3, Number(process.env.LOGIN_MAX_FAILED_ATTEMPTS) || 5);
+const lockMinutes = () => Math.max(1, Number(process.env.LOGIN_LOCK_MINUTES) || 15);
+const LOCKED_MESSAGE = 'Too many failed sign-in attempts. This account is temporarily locked; try again later or reset your password.';
 
 const login = async (req, res) => {
   try {
@@ -105,13 +118,39 @@ const login = async (req, res) => {
       where: { email: email.toLowerCase() },
     });
 
+    if (user && user.lockedUntil && user.lockedUntil > new Date()) {
+      void recordAudit({ req, action: 'LOGIN_BLOCKED_LOCKED', outcome: 'denied', actorId: user.id, actorRole: user.subRole || user.role, resourceType: 'User', resourceId: user.id });
+      return res.status(429).json({ success: false, code: 'ACCOUNT_LOCKED', message: LOCKED_MESSAGE });
+    }
+
     if (!user || !(await matchPassword(password, user.password))) {
+      if (user) {
+        const failures = (user.failedLoginCount || 0) + 1;
+        const locked = failures >= maxFailedAttempts();
+        await prisma.user.update({
+          where: { id: user.id },
+          data: locked
+            ? { failedLoginCount: 0, lockedUntil: new Date(Date.now() + lockMinutes() * 60 * 1000) }
+            : { failedLoginCount: failures },
+        });
+        void recordAudit({ req, action: locked ? 'ACCOUNT_LOCKED' : 'LOGIN_FAILED', outcome: 'failure', actorId: user.id, actorRole: user.subRole || user.role, resourceType: 'User', resourceId: user.id });
+        if (locked) {
+          logger.warn('account_locked', { userId: user.id, requestId: req.id });
+          return res.status(429).json({ success: false, code: 'ACCOUNT_LOCKED', message: LOCKED_MESSAGE });
+        }
+      }
       return res.status(401).json({ success: false, message: 'Invalid credentials' });
     }
 
+    if (user.failedLoginCount || user.lockedUntil) {
+      await prisma.user.update({ where: { id: user.id }, data: { failedLoginCount: 0, lockedUntil: null } });
+    }
+
     if (!user.isActive) {
+      void recordAudit({ req, action: 'LOGIN_DENIED_INACTIVE', outcome: 'denied', actorId: user.id, actorRole: user.subRole || user.role, resourceType: 'User', resourceId: user.id });
       return res.status(401).json({ success: false, message: 'Account is deactivated. Contact admin.' });
     }
+    void recordAudit({ req, action: 'LOGIN_SUCCEEDED', actorId: user.id, actorRole: user.subRole || user.role, resourceType: 'User', resourceId: user.id });
 
     const token = generateToken(user);
 
@@ -138,7 +177,7 @@ const login = async (req, res) => {
       },
     });
   } catch (err) {
-    logger.error('Login error:', err.message);
+    logSafeError(logger, 'login_failed', err, { requestId: req.id });
     return res.status(500).json({ success: false, message: 'Internal server error' });
   }
 };
@@ -157,6 +196,7 @@ const forgotPassword = async (req, res) => {
     if (!user) return res.status(200).json(genericResponse);
 
     const { rawToken, resetPasswordToken, resetPasswordExpire } = getResetPasswordToken();
+    void recordAudit({ req, action: 'PASSWORD_RESET_REQUESTED', actorId: user.id, actorRole: user.subRole || user.role, resourceType: 'User', resourceId: user.id });
 
     await prisma.user.update({
       where: { id: user.id },
@@ -172,7 +212,7 @@ const forgotPassword = async (req, res) => {
     try {
       await sendEmail({
         email: user.email,
-        subject: 'Password Reset Request - MediCare HMS',
+        subject: `Password reset — ${process.env.HOSPITAL_NAME || 'MediLink'}`,
         message,
       });
 
@@ -186,11 +226,11 @@ const forgotPassword = async (req, res) => {
         },
       });
 
-      logger.error('Password reset email delivery failed:', emailErr.message);
+      logSafeError(logger, 'password_reset_email_failed', emailErr, { requestId: req.id });
       return res.status(200).json(genericResponse);
     }
   } catch (err) {
-    logger.error('Forgot password error:', err.message);
+    logSafeError(logger, 'forgot_password_failed', err, { requestId: req.id });
     return res.status(500).json({
       success: false,
       message: 'Internal server error',
@@ -227,10 +267,15 @@ const resetPassword = async (req, res) => {
         password: hashedPassword,
         resetPasswordToken: null,
         resetPasswordExpire: null,
+        // Revoke every existing session and lift any lockout.
+        tokenVersion: { increment: 1 },
+        failedLoginCount: 0,
+        lockedUntil: null,
       },
     });
 
     const token = generateToken(updatedUser);
+    void recordAudit({ req, action: 'PASSWORD_RESET_COMPLETED', actorId: updatedUser.id, actorRole: updatedUser.subRole || updatedUser.role, resourceType: 'User', resourceId: updatedUser.id });
 
     res.status(200).json({
       success: true,
@@ -238,7 +283,7 @@ const resetPassword = async (req, res) => {
       token,
     });
   } catch (err) {
-    console.error('❌ Reset password error:', err);
+    logSafeError(logger, 'reset_password_failed', err, { requestId: req.id });
     return res.status(500).json({
       success: false,
       message: 'Internal server error',
@@ -281,7 +326,7 @@ const verifyToken = async (req, res) => {
       },
     });
   } catch (err) {
-    console.error('❌ Verify token error:', err);
+    logSafeError(logger, 'verify_token_failed', err, { requestId: req.id });
     return res.status(500).json({
       success: false,
       message: 'Internal server error',
@@ -293,6 +338,7 @@ const getMe = async (req, res) => {
   try {
     const user = await prisma.user.findFirst({
       where: { OR: [{ id: req.user.id }, { legacyMongoId: req.user.id }] },
+      select: SAFE_USER_SELECT,
     });
 
     if (!user) {
@@ -302,11 +348,10 @@ const getMe = async (req, res) => {
       });
     }
 
-    const { password, ...userWithoutPassword } = user;
     res.status(200).json({
       success: true,
       data: {
-        ...userWithoutPassword,
+        ...user,
         _id: user.id,
         address: {
           street: user.street,
@@ -318,7 +363,7 @@ const getMe = async (req, res) => {
       },
     });
   } catch (err) {
-    console.error('❌ Get me error:', err);
+    logSafeError(logger, 'get_me_failed', err, { requestId: req.id });
     return res.status(500).json({
       success: false,
       message: 'Internal server error',
@@ -340,6 +385,7 @@ const updatePassword = async (req, res) => {
     }
 
     if (!(await matchPassword(req.body.currentPassword, user.password))) {
+      void recordAudit({ req, action: 'PASSWORD_CHANGE_FAILED', outcome: 'failure', resourceType: 'User', resourceId: user.id });
       return res.status(401).json({
         success: false,
         message: 'Current password is incorrect',
@@ -347,12 +393,14 @@ const updatePassword = async (req, res) => {
     }
 
     const hashedPassword = await hashPassword(req.body.newPassword);
+    // Revokes every other session; the caller receives a fresh token.
     const updatedUser = await prisma.user.update({
       where: { id: user.id },
-      data: { password: hashedPassword },
+      data: { password: hashedPassword, tokenVersion: { increment: 1 } },
     });
 
     const token = generateToken(updatedUser);
+    void recordAudit({ req, action: 'PASSWORD_CHANGED', resourceType: 'User', resourceId: updatedUser.id });
 
     res.status(200).json({
       success: true,
@@ -360,11 +408,24 @@ const updatePassword = async (req, res) => {
       token,
     });
   } catch (err) {
-    console.error('❌ Update password error:', err);
+    logSafeError(logger, 'update_password_failed', err, { requestId: req.id });
     return res.status(500).json({
       success: false,
       message: 'Internal server error',
     });
+  }
+};
+
+// Server-side sign-out: increments tokenVersion, which revokes every token
+// issued to this account (all devices).
+const logout = async (req, res) => {
+  try {
+    await prisma.user.update({ where: { id: req.user.id }, data: { tokenVersion: { increment: 1 } } });
+    void recordAudit({ req, action: 'LOGGED_OUT', resourceType: 'User', resourceId: req.user.id });
+    return res.status(200).json({ success: true, message: 'Signed out' });
+  } catch (err) {
+    logSafeError(logger, 'logout_failed', err, { requestId: req.id });
+    return res.status(500).json({ success: false, message: 'Internal server error' });
   }
 };
 
@@ -420,7 +481,7 @@ const updateProfile = async (req, res) => {
       },
     });
   } catch (err) {
-    logger.error('Update profile error:', err.message);
+    logSafeError(logger, 'update_profile_failed', err, { requestId: req.id });
     res.status(500).json({ success: false, message: 'Internal server error' });
   }
 };
@@ -476,7 +537,7 @@ const getMyProfile = async (req, res) => {
       roleProfile: roleProfile ? { ...roleProfile, _id: roleProfile.id } : null,
     });
   } catch (err) {
-    logger.error('Get my profile error:', err.message);
+    logSafeError(logger, 'get_my_profile_failed', err, { requestId: req.id });
     res.status(500).json({ success: false, message: 'Internal server error' });
   }
 };
@@ -506,12 +567,32 @@ const uploadAvatarImage = async (req, res) => {
       avatarUrl,
     });
   } catch (err) {
-    logger.error('Avatar upload error:', err.message);
+    logSafeError(logger, 'avatar_upload_failed', err, { requestId: req.id });
     res.status(500).json({ success: false, message: 'Upload failed' });
   }
 };
 
+const AVATAR_TYPES = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp' };
+
+// Streams the signed-in user's own uploaded avatar (no public URL exists).
+const getAvatar = async (req, res) => {
+  try {
+    const user = await prisma.user.findUnique({ where: { id: req.user.id }, select: { avatar: true } });
+    const match = /^\/uploads\/avatars\/([\w.-]+)$/.exec(user?.avatar || '');
+    const type = match && AVATAR_TYPES[path.extname(match[1]).toLowerCase()];
+    if (!match || !type) return res.status(404).json({ success: false, message: 'No uploaded avatar' });
+    const file = [AVATAR_DIR, LEGACY_AVATAR_DIR].map((dir) => path.join(dir, match[1])).find((candidate) => fs.existsSync(candidate));
+    if (!file) return res.status(404).json({ success: false, message: 'No uploaded avatar' });
+    res.set({ 'Content-Type': type, 'Cache-Control': 'private, max-age=300', 'X-Content-Type-Options': 'nosniff' });
+    return res.sendFile(file);
+  } catch (err) {
+    logSafeError(logger, 'avatar_read_failed', err, { requestId: req.id });
+    return res.status(500).json({ success: false, message: 'Internal server error' });
+  }
+};
+
 module.exports = {
+  getAvatar,
   register,
   login,
   forgotPassword,
@@ -519,6 +600,7 @@ module.exports = {
   verifyToken,
   getMe,
   updatePassword,
+  logout,
   updateProfile,
   getMyProfile,
   uploadAvatarImage,

@@ -1,6 +1,7 @@
 'use strict';
 const express = require('express');
 const router = express.Router();
+const { auditRoute, fromParam, patientFromResource, idOf } = require('../utils/audit');
 const { protect, authorize } = require('../middleware/auth');
 const { requirePatientAccess } = require('../middleware/patientAccess');
 const { body } = require('express-validator');
@@ -16,20 +17,43 @@ const { runAdminInsights }       = require('../services/ai/agents/adminInsights'
 const { runPharmacyAlerts }      = require('../services/ai/agents/pharmacyAlerts');
 const { runAuditedAi, getAiAuditSummary } = require('../services/ai/audit');
 const { aiRateLimiter, aiConcurrencyLimit } = require('../middleware/aiUsageLimits');
+const { reliabilityQuery } = require('../middleware/queryValidation');
+const logger = require('../utils/logger');
+const { logSafeError } = require('../utils/redact');
+const { patientSafeAiResponses } = require('../utils/aiPatientView');
+const { resolveLocale } = require('../services/ai/locale');
+const prisma = require('../config/prisma');
 
 const audited = (req, agent, operation) => runAuditedAi({ agent, requesterId: req.user.id, operation });
+
+// Patients get contacts for the state on their profile; staff act from the
+// hospital, so they get the hospital's location. The location stays on the
+// server and is never sent to the AI provider. A lookup failure falls back to
+// the hospital default rather than blocking care.
+const localeFor = async (req) => {
+  if (req.user.role !== 'Patient') return resolveLocale();
+  try {
+    const place = await prisma.user.findUnique({ where: { id: req.user.id }, select: { state: true, country: true } });
+    return resolveLocale(place || {});
+  } catch (err) {
+    logSafeError(logger, 'ai_locale_lookup_failed', err, { requestId: req.id });
+    return resolveLocale();
+  }
+};
 
 // All AI routes require authentication
 router.use(protect);
 router.use(aiRateLimiter);
 router.use(aiConcurrencyLimit);
+// Patients never receive provider/model/fallback metadata (audit is unaffected).
+router.use(patientSafeAiResponses);
 
-router.get('/reliability', authorize('Admin'), async (req, res) => {
+router.get('/reliability', authorize('Admin'), reliabilityQuery, async (req, res) => {
   try {
     const data = await getAiAuditSummary(req.query.hours);
     res.json({ success: true, data });
   } catch (error) {
-    console.error('[AI /reliability]', error.code || error.message);
+    logSafeError(logger, 'ai_reliability_failed', error, { requestId: req.id });
     res.status(503).json({ success: false, message: 'AI reliability data is unavailable until audit storage is ready' });
   }
 });
@@ -45,12 +69,13 @@ router.post('/chat', authorize('Admin', 'Doctor', 'Patient', 'Nurse', 'Reception
   try {
     const { message, history } = req.body;
     if (!message?.trim()) return res.status(400).json({ success: false, message: 'message is required' });
+    const locale = await localeFor(req);
     const data = await audited(req, 'patient_assistant', () => runPatientAssistant({
-      message, history, userData: { name: req.user.name, role: req.user.role },
+      message, history, userData: { role: req.user.role }, locale,
     }));
     res.json({ success: true, data });
   } catch (err) {
-    console.error('[AI /chat]', err.message);
+    logSafeError(logger, 'ai_request_failed', err, { requestId: req.id, agentRoute: '/chat' });
     res.status(500).json({ success: false, message: 'AI service error' });
   }
 });
@@ -65,10 +90,11 @@ router.post('/symptom-analysis', authorize('Admin', 'Doctor', 'Patient', 'Nurse'
   try {
     const { symptoms, age, gender } = req.body;
     if (!symptoms) return res.status(400).json({ success: false, message: 'symptoms is required' });
-    const data = await audited(req, 'symptom_analysis', () => runSymptomAnalysis({ symptoms, age, gender }));
+    const locale = await localeFor(req);
+    const data = await audited(req, 'symptom_analysis', () => runSymptomAnalysis({ symptoms, age, gender, locale }));
     res.json({ success: true, data });
   } catch (err) {
-    console.error('[AI /symptom-analysis]', err.message);
+    logSafeError(logger, 'ai_request_failed', err, { requestId: req.id, agentRoute: '/symptom-analysis' });
     res.status(500).json({ success: false, message: 'AI service error' });
   }
 });
@@ -85,7 +111,7 @@ router.post('/report-analysis', authorize('Admin', 'Doctor', 'Patient', 'Lab Tec
     const data = await audited(req, 'report_analysis', () => runReportAnalysis({ reportText, reportType }));
     res.json({ success: true, data });
   } catch (err) {
-    console.error('[AI /report-analysis]', err.message);
+    logSafeError(logger, 'ai_request_failed', err, { requestId: req.id, agentRoute: '/report-analysis' });
     res.status(500).json({ success: false, message: 'AI service error' });
   }
 });
@@ -103,10 +129,11 @@ router.post('/health-risk', authorize('Admin', 'Doctor', 'Patient'), [
   try {
     const { age, gender, chronicConditions, acuteSymptoms } = req.body;
     if (!age) return res.status(400).json({ success: false, message: 'age is required' });
-    const data = await audited(req, 'health_risk', () => runHealthRisk({ age, gender, chronicConditions, acuteSymptoms }));
+    const locale = await localeFor(req);
+    const data = await audited(req, 'health_risk', () => runHealthRisk({ age, gender, chronicConditions, acuteSymptoms, locale }));
     res.json({ success: true, data });
   } catch (err) {
-    console.error('[AI /health-risk]', err.message);
+    logSafeError(logger, 'ai_request_failed', err, { requestId: req.id, agentRoute: '/health-risk' });
     res.status(500).json({ success: false, message: 'AI service error' });
   }
 });
@@ -125,7 +152,7 @@ router.post('/bed-allocation', authorize('Admin', 'Doctor', 'Nurse', 'Ward Manag
     const data = await audited(req, 'bed_allocation', () => runBedAllocation({ condition, urgency, age, gender }));
     res.json({ success: true, data });
   } catch (err) {
-    console.error('[AI /bed-allocation]', err.message);
+    logSafeError(logger, 'ai_request_failed', err, { requestId: req.id, agentRoute: '/bed-allocation' });
     res.status(500).json({ success: false, message: 'AI service error' });
   }
 });
@@ -142,19 +169,19 @@ router.post('/appointment-optimizer', authorize('Admin', 'Doctor', 'Patient', 'R
     const data = await audited(req, 'appointment_optimizer', () => runAppointmentOptimizer({ symptoms, department }));
     res.json({ success: true, data });
   } catch (err) {
-    console.error('[AI /appointment-optimizer]', err.message);
+    logSafeError(logger, 'ai_request_failed', err, { requestId: req.id, agentRoute: '/appointment-optimizer' });
     res.status(500).json({ success: false, message: 'AI service error' });
   }
 });
 
 // ── Patient Summary — accessible to Patient (own), Doctor, Admin, Nurse ─────
-router.get('/patient-summary/:patientId', requirePatientAccess('Admin', 'Doctor', 'Nurse'), async (req, res) => {
+router.get('/patient-summary/:patientId', auditRoute('AI_PATIENT_SUMMARY_VIEWED', { resourceType: 'Patient', resourceId: patientFromResource, patientId: patientFromResource }), requirePatientAccess('Admin', 'Doctor', 'Nurse'), async (req, res) => {
   try {
     const data = await audited(req, 'patient_summary', () => runPatientSummary({ patientId: req.patientResource.id }));
     res.json({ success: true, data });
   } catch (err) {
-    console.error('[AI /patient-summary]', err.message);
-    res.status(500).json({ success: false, message: err.message || 'AI service error' });
+    logSafeError(logger, 'ai_request_failed', err, { requestId: req.id, agentRoute: '/patient-summary' });
+    res.status(500).json({ success: false, message: 'AI service error' });
   }
 });
 
@@ -170,9 +197,10 @@ router.post('/symptom-to-appointment', authorize('Admin', 'Doctor', 'Patient', '
     if (!symptoms) return res.status(400).json({ success: false, message: 'symptoms is required' });
 
     // Chain: analyze symptoms → use detected department for appointment optimizer
+    const locale = await localeFor(req);
     const chained = await audited(req, 'symptom_to_appointment', async () => {
-      const symptomResult = await runSymptomAnalysis({ symptoms, age, gender });
-      const detectedDept = symptomResult?.conditions?.[0]?.department || null;
+      const symptomResult = await runSymptomAnalysis({ symptoms, age, gender, locale });
+      const detectedDept = symptomResult?.department || null;
       const appointmentOptimizer = await runAppointmentOptimizer({ symptoms, department: detectedDept });
       return { symptomAnalysis: symptomResult, appointmentOptimizer, detectedDepartment: detectedDept,
         _source: symptomResult._source === 'llm' && appointmentOptimizer._source === 'llm' ? 'llm' : 'rules',
@@ -184,7 +212,7 @@ router.post('/symptom-to-appointment', authorize('Admin', 'Doctor', 'Patient', '
       data: chained,
     });
   } catch (err) {
-    console.error('[AI /symptom-to-appointment]', err.message);
+    logSafeError(logger, 'ai_request_failed', err, { requestId: req.id, agentRoute: '/symptom-to-appointment' });
     res.status(500).json({ success: false, message: 'AI service error' });
   }
 });
@@ -201,7 +229,7 @@ router.get('/admin-insights', async (req, res) => {
     const data = await audited(req, 'admin_insights', () => runAdminInsights());
     res.json({ success: true, data });
   } catch (err) {
-    console.error('[AI /admin-insights]', err.message);
+    logSafeError(logger, 'ai_request_failed', err, { requestId: req.id, agentRoute: '/admin-insights' });
     res.status(500).json({ success: false, message: 'AI service error' });
   }
 });
@@ -218,7 +246,7 @@ router.get('/pharmacy-alerts', async (req, res) => {
     const data = await audited(req, 'pharmacy_alerts', () => runPharmacyAlerts());
     res.json({ success: true, data });
   } catch (err) {
-    console.error('[AI /pharmacy-alerts]', err.message);
+    logSafeError(logger, 'ai_request_failed', err, { requestId: req.id, agentRoute: '/pharmacy-alerts' });
     res.status(500).json({ success: false, message: 'AI service error' });
   }
 });

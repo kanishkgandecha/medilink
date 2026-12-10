@@ -5,10 +5,16 @@ const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 const logger = require('./utils/logger');
 const errorHandler = require('./middleware/errorHandler');
+const requestLogger = require('./middleware/requestLogger');
+const sanitizeResponse = require('./middleware/sanitizeResponse');
+const { safeErrorMeta } = require('./utils/redact');
 const prisma = require('./config/prisma');
 const { validateEnvironment } = require('./config/env');
 
 validateEnvironment();
+// Fail fast on an invalid AI location or language pack, or an unknown hospital location.
+require('./services/ai/locale').assertHospitalLocation();
+require('./services/ai/language').loadLanguagePacks();
 
 // Routes
 const authRoutes = require('./routes/authRoutes');
@@ -23,43 +29,39 @@ const staffRoutes = require('./routes/staffRoutes');
 const reportRoutes = require('./routes/reportRoutes');
 const dashboardRoutes = require('./routes/dashboardRoutes');
 const aiRoutes = require('./routes/aiRoutes');
+const auditRoutes = require('./routes/auditRoutes');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
 
-// ── CORS ────────────────────────────────────────────────────
-const allowedOrigins = [
-  'http://localhost:3000',
-  'http://localhost:3001',
-  'http://localhost:5173',
-  'http://127.0.0.1:3000',
-  'http://127.0.0.1:3001',
-  'http://127.0.0.1:5173',
-  process.env.FRONTEND_URL,
-  'https://medilinkfinal-git-main-kanishks-projects-810056d9.vercel.app',
-  'https://medilink-oajt.onrender.com',
-].filter(Boolean);
+// ── CORS (configuration-driven; see config/cors.js) ─────────
+const { buildCorsOptions, allowedOrigins: resolveAllowedOrigins } = require('./config/cors');
+const allowedOrigins = resolveAllowedOrigins();
+const corsOptions = buildCorsOptions();
 
-const corsOptions = {
-  origin: (origin, callback) => {
-    if (!origin) return callback(null, true);
-    if (process.env.NODE_ENV !== 'production') return callback(null, true);
-    if (allowedOrigins.includes(origin)) {
-      return callback(null, true);
-    }
-    return callback(new Error('CORS blocked by server'), false);
-  },
-  credentials: true,
-  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'Accept', 'Origin', 'X-Requested-With'],
-};
+// Behind a reverse proxy set TRUST_PROXY (e.g. "1" for one hop) so rate limits
+// and logs use the client address instead of the proxy's.
+if (process.env.TRUST_PROXY) {
+  const hops = Number(process.env.TRUST_PROXY);
+  app.set('trust proxy', Number.isInteger(hops) ? hops : process.env.TRUST_PROXY);
+}
+
+// ── Request ID, safe request logging, response sanitization ─
+// Logs method, route pattern, status, and duration only — never raw URLs,
+// query strings, headers, or bodies. Every JSON response has credential
+// fields stripped as defense in depth.
+app.use(requestLogger);
+app.use(sanitizeResponse);
 
 app.use(cors(corsOptions));
 app.options('*', cors(corsOptions));
 
 // ── Body parsers ─────────────────────────────────────────────
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+// The largest JSON payload (clinical note / report text) is ~12k characters;
+// files use multipart uploads with their own limits.
+const BODY_LIMIT = process.env.API_BODY_LIMIT || '1mb';
+app.use(express.json({ limit: BODY_LIMIT }));
+app.use(express.urlencoded({ extended: true, limit: BODY_LIMIT }));
 
 // ── Security ─────────────────────────────────────────────────
 app.use(helmet({
@@ -79,7 +81,7 @@ app.use(helmet({
 // General API limiter — skip auth routes (they have their own limiter)
 const limiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 500,
+  max: Number(process.env.API_RATE_LIMIT_MAX) || 500,
   standardHeaders: true,
   legacyHeaders: false,
   skip: (req) => req.originalUrl.startsWith('/api/auth'),
@@ -98,20 +100,15 @@ const authLimiter = rateLimit({
 });
 app.use('/api/auth/', authLimiter);
 
-// ── Request logger ───────────────────────────────────────────
-app.use((req, _res, next) => {
-  logger.info(`${req.method} ${req.originalUrl}`);
-  next();
-});
 
 // ── PostgreSQL / Prisma Connection Check ─────────────────────
 if (require.main === module) {
   prisma.$connect().then(() => logger.info('PostgreSQL connected successfully via Prisma'))
-    .catch((err) => logger.error('PostgreSQL connection error:', err.message));
+    .catch((err) => logger.error('postgres_connection_failed', safeErrorMeta(err)));
 }
 
-// ── Static uploads ──────────────────────────────────────────
-app.use('/uploads', express.static(require('path').join(__dirname, 'uploads')));
+// No public static file mount: avatars and report attachments are served only
+// through authenticated routes (GET /api/auth/avatar, attachment download).
 
 // ── API Routes ───────────────────────────────────────────────
 app.use('/api/auth', authRoutes);
@@ -126,6 +123,7 @@ app.use('/api/staff', staffRoutes);
 app.use('/api/reports', reportRoutes);
 app.use('/api/dashboards', dashboardRoutes);
 app.use('/api/ai', aiRoutes);
+app.use('/api/audit-events', auditRoutes);
 
 // ── Health & Root ────────────────────────────────────────────
 app.get('/', (_req, res) => res.status(200).json({ message: 'MediLink API is running', health: '/health' }));
@@ -134,7 +132,7 @@ app.get('/health', async (_req, res) => {
     await prisma.$queryRaw`SELECT 1`;
     return res.status(200).json({ status: 'ok', database: 'PostgreSQL', timestamp: new Date().toISOString() });
   } catch (error) {
-    logger.error(`Health check failed: ${error.message}`);
+    logger.error('health_check_failed', safeErrorMeta(error));
     return res.status(503).json({ status: 'unavailable', database: 'PostgreSQL', timestamp: new Date().toISOString() });
   }
 });
@@ -166,6 +164,7 @@ const shutdown = (exitCode, signal) => {
 
   server.close(async () => {
     try {
+      await require('./utils/audit').flushAudits();
       await prisma.$disconnect();
     } finally {
       clearTimeout(forceExit);
@@ -179,12 +178,17 @@ if (require.main === module) {
   process.on('SIGTERM', () => shutdown(0, 'SIGTERM'));
   process.on('SIGINT', () => shutdown(0, 'SIGINT'));
   process.on('unhandledRejection', (reason) => {
-    const msg = reason instanceof Error ? reason.stack : String(reason);
-    logger.error(`Unhandled Rejection: ${msg}`);
+    logger.error('unhandled_rejection', {
+      ...safeErrorMeta(reason instanceof Error ? reason : new Error('non-error rejection')),
+      ...(process.env.NODE_ENV === 'production' ? {} : { stack: reason instanceof Error ? reason.stack : undefined }),
+    });
     shutdown(1, 'unhandled rejection');
   });
   process.on('uncaughtException', (err) => {
-    logger.error(`Uncaught Exception: ${err.message}\n${err.stack}`);
+    logger.error('uncaught_exception', {
+      ...safeErrorMeta(err),
+      ...(process.env.NODE_ENV === 'production' ? {} : { stack: err.stack }),
+    });
     if (err.code === 'EADDRINUSE') {
       logger.error(`Port ${PORT} is already in use. Stop the existing server process first.`);
       process.exit(1);

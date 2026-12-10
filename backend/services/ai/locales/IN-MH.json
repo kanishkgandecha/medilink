@@ -1,0 +1,49 @@
+{
+  "code": "IN-MH",
+  "parent": "IN",
+  "name": "Maharashtra",
+  "aliases": [
+    "maharashtra",
+    "mh",
+    "maharastra",
+    "maharashtr"
+  ],
+  "languages": [
+    "mr",
+    "hi",
+    "en"
+  ],
+  "contacts": {
+    "ambulance": {
+      "number": "108",
+      "label": "Ambulance (108)",
+      "purpose": "ambulance",
+      "source": {
+        "title": "Maharashtra Emergency Medical Services (MEMS) Dial 108",
+        "url": "https://medicaldialogues.in/maharashtra-government-to-totally-fund-phone-an-ambulance-service",
+        "retrievedAt": "2026-11-01"
+      },
+      "reviewStatus": "pending_clinician_review",
+      "reviewedBy": null
+    }
+  },
+  "seasons": [
+    {
+      "id": "summer-heat",
+      "months": [
+        3,
+        4,
+        5,
+        6
+      ],
+      "source": {
+        "title": "IMD core heat-wave zone (pre-monsoon outlooks, March–May with heat waves into June)",
+        "url": "https://www.business-standard.com/article/pti-stories/mar-may-period-likely-to-be-warmer-than-normal-imd-120022800674_1.html",
+        "retrievedAt": "2026-11-01",
+        "note": "State is in IMD's listed core heat-wave zone (2018/2020 outlooks); check the current IMD seasonal bulletin and the NCDC National Action Plan on Heat-Related Illnesses. IMD lists Vidarbha, Marathwada, and central Maharashtra; applied statewide, which over-includes the coast (Konkan, Mumbai)."
+      },
+      "reviewStatus": "pending_clinician_review",
+      "reviewedBy": null
+    }
+  ]
+}
